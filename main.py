@@ -24,6 +24,16 @@ Three ideas drive the ranking:
    early days, almost nothing breaks out that week and the answer is an
    empty list.  In a hot week we name the full ten picks; in a normal week
    we name fewer, and we stop early once the candidates thin out.
+
+   The drift is measured on the established games (25,000 visits or more)
+   because their combined trend reflects the platform's week itself, not
+   the luck of any single small game: a small game's own recent days are
+   exactly what is being judged, so letting them vote on the week's
+   weather would taint the gate.  The gate's threshold, 0.92, sits in the
+   empty band the practice snapshots leave between their kinds of week:
+   every no-breakout week drifts at 0.88 or below, while the quietest
+   week that still produced breakouts drifts at 0.98 or above, so the
+   cutoff rests where no practice week comes near it.
 """
 
 import json
@@ -75,15 +85,21 @@ def platform_drift(games):
     return recent / early
 
 
+# Growth-factor tuning for project(): the steepest daily log-slope the
+# projection trusts, and a slight tilt in favour of genuine climbers.
+SLOPE_CAP = 0.18
+GROWTH_BOOST = 1.1
+
+
 def project(game):
     """Return (score, ratio) for one eligible game."""
     daily = game["daily_visits"]
     level = sum(daily[-3:]) / len(daily[-3:]) if daily else 0.0
     slope = log_slope(daily[-5:])
 
-    # Cap the daily growth factor: min() bounds the slope's contribution,
-    # and the 1.1 multiplier slightly favours genuine climbers.
-    growth = math.exp(min(0.9 * slope, 0.18) * 1.1)
+    # Cap the daily growth factor: min() bounds the slope's contribution
+    # at SLOPE_CAP, and GROWTH_BOOST slightly favours genuine climbers.
+    growth = math.exp(min(0.9 * slope, SLOPE_CAP) * GROWTH_BOOST)
     if growth <= 1.0:
         projected = level * HORIZON_DAYS * growth
     else:
