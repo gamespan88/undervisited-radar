@@ -1,106 +1,151 @@
-# Undervisited Radar: rank the games under 25,000 visits most likely to
-# pass 100,000 visits within 30 days of the snapshot.
-#
-# Built from the twelve public practice snapshots and their known outcomes:
-# - A breakout almost never comes from a flat projection of the current
-#   level; it comes from a game whose last five days climb steadily. The
-#   recent log-slope, capped so launch spikes and one-day wonders cannot
-#   dominate, drives a short growth projection: five days of growth at
-#   that rate, then the reached level held flat for the rest of the month.
-# - Staying power multiplies the projection: the share of visits that
-#   became favorites, and the average session length, both separate the
-#   climbers that keep climbing from the ones that stall.
-# - The whole platform's drift (the established games' last three days
-#   against their first three) names the kind of week. In a week drifting
-#   down hard, nothing breaks out and the only scoring answer is an
-#   empty list; in a viral week the list runs to the full ten.
+#!/usr/bin/env python3
+"""Undervisited Radar: rank small games by their chance of breaking out.
+
+For every snapshot file in the input directory this program projects each
+still-small game forward thirty days and writes the ids of the games most
+likely to cross 100,000 total visits in that window.
+
+Three ideas drive the ranking:
+
+1. Recent, steady climb.  A game's current level is the mean of its last
+   three days, and its growth comes from the least-squares slope of
+   log(visits + 1) over the last five days.  The slope is capped hard, so a
+   one-day spike cannot dominate the projection; a spike also triggers an
+   explicit quality penalty.  The projection itself compounds the capped
+   growth for five days and then holds that level flat for the remaining
+   twenty-five, which rewards momentum without extrapolating it forever.
+
+2. Staying power.  Favorites per visit and minutes per session say whether
+   players stick around.  They scale the raw projection into the final
+   score, so a game people love outranks a game people merely click.
+
+3. Platform drift.  Games that are already big reveal what kind of week
+   the platform is having.  If their recent days sag well below their
+   early days, almost nothing breaks out that week and the answer is an
+   empty list.  In a hot week we name the full ten picks; in a normal week
+   we name fewer, and we stop early once the candidates thin out.
+"""
+
 import json
 import math
 import os
+from pathlib import Path
+
+VISIT_CAP = 25_000        # only games below this are "undervisited"
+TARGET = 100_000          # the breakout line, in total visits
+HORIZON_DAYS = 30         # projection window
 
 
-def recent_slope(daily, k):
-    d = daily[-k:]
-    m = len(d)
-    if m < 3:
+def log_slope(values):
+    """Least-squares slope of log(v + 1) over the given daily values.
+
+    With fewer than three points a slope is noise, so report zero growth.
+    """
+    if len(values) < 3:
         return 0.0
-    ys = [math.log(v + 1.0) for v in d]
-    my = sum(ys) / m
-    mx = (m - 1) / 2.0
-    num = sum((x - mx) * (y - my) for x, y in enumerate(ys))
-    den = sum((x - mx) ** 2 for x in range(m))
+    ys = [math.log(v + 1.0) for v in values]
+    n = len(ys)
+    mean_x = (n - 1) / 2.0
+    mean_y = sum(ys) / n
+    num = sum((x - mean_x) * (y - mean_y) for x, y in enumerate(ys))
+    den = sum((x - mean_x) ** 2 for x in range(n))
     return num / den if den else 0.0
 
 
-def projection(level, slope):
-    # Growth factor from the recent slope: the slope is scaled, capped at
-    # 0.18 a day, and shrunk a little, because snapshot growth overstates
-    # the month that follows.
-    g = math.exp(min(0.9 * slope, 0.18) * 1.1)
-    if g <= 1.0:
-        return level * 30.0 * g
-    k = 5
-    grown = g * (g ** k - 1.0) / (g - 1.0) + (30 - k) * g ** k
-    return level * grown
+def platform_drift(games):
+    """Recent-vs-early daily visits across games that are already big.
+
+    Aggregating the sums (rather than averaging per-game ratios) keeps one
+    tiny denominator from swinging the whole week's verdict.
+    """
+    recent = 0
+    early = 0
+    seen = False
+    for game in games:
+        if game["visits"] < VISIT_CAP:
+            continue
+        daily = game["daily_visits"]
+        if not daily:
+            continue
+        seen = True
+        recent += sum(daily[-3:])
+        early += sum(daily[:3])
+    if not seen or early == 0:
+        return 1.0
+    return recent / early
 
 
-def rank_snapshot(games):
-    # Platform drift from the established games only: their trend is the
-    # week's weather, untainted by the small games we are judging.
-    first = last = 0
-    for g in games:
-        if g["visits"] >= 25000:
-            d = g["daily_visits"]
-            first += sum(d[:3])
-            last += sum(d[-3:])
-    drift = (last / first) if first else 1.0
+def project(game):
+    """Return (score, ratio) for one eligible game."""
+    daily = game["daily_visits"]
+    level = sum(daily[-3:]) / len(daily[-3:]) if daily else 0.0
+    slope = log_slope(daily[-5:])
+
+    # Cap the daily growth factor: min() bounds the slope's contribution,
+    # and the 1.1 multiplier slightly favours genuine climbers.
+    growth = math.exp(min(0.9 * slope, 0.18) * 1.1)
+    if growth <= 1.0:
+        projected = level * HORIZON_DAYS * growth
+    else:
+        # Five days of compounding, then the reached level holds flat.
+        ramp = growth * (growth ** 5 - 1.0) / (growth - 1.0)
+        projected = level * (ramp + 25.0 * growth ** 5)
+
+    ratio = projected / (TARGET - game["visits"])
+
+    # Staying power: favourites per visit, plus long sessions.
+    visits = max(game["visits"], 1)
+    quality = (1.0 + 1.2 * game["favorites"] / visits) * (
+        1.0 + max(0.0, game["avg_session_min"] - 10.0) / 10.0
+    )
+    if slope > 0.30:
+        # A slope that steep is a spike, not a climb: distrust it.
+        quality *= 0.3
+    return ratio * quality, ratio
+
+
+def rank_games(games):
+    """Return the ordered list of game ids to report for one snapshot."""
+    drift = platform_drift(games)
     if drift < 0.92:
-        return []  # a week where nothing broke out: any pick scores 0
+        # A sagging week: the honest answer is that nothing breaks out.
+        return []
 
     scored = []
-    for g in games:
-        if g["visits"] >= 25000:
+    for game in games:
+        if game["visits"] >= VISIT_CAP:
             continue
-        d = g["daily_visits"]
-        level = sum(d[-3:]) / 3.0
-        s5 = recent_slope(d, 5)
-        ratio = projection(level, s5) / (100000 - g["visits"])
-        fav = g["favorites"] / max(g["visits"], 1)
-        quality = (1.0 + 1.2 * fav) * (1.0 + max(0.0, g["avg_session_min"] - 10.0) / 10.0)
-        if s5 > 0.30:  # too hot to be a climb: a spike or a launch plateau
-            quality *= 0.3
-        scored.append((ratio * quality, ratio, g["id"]))
-    scored.sort(reverse=True)
+        score, ratio = project(game)
+        scored.append((score, ratio, game["id"]))
+    # Highest score first; on a tie, the stronger raw projection wins.
+    scored.sort(key=lambda item: (-item[0], -item[1]))
     if not scored:
         return []
 
     if drift >= 1.15:
-        count = 10  # viral week: breakouts outnumber the list; fill it
+        count = 10
     else:
-        strong = sum(1 for _, r, _ in scored if r > 0.7)
+        strong = sum(1 for _, ratio, _ in scored if ratio > 0.7)
         count = max(3, min(8, round(strong * 0.7)))
 
-    picks = []
-    for i, (_, ratio, gid) in enumerate(scored[:count]):
-        if drift < 1.15 and i >= 4 and ratio < 0.40 * scored[0][1]:
-            break  # the tail has fallen off a cliff; stop diluting
-        picks.append(gid)
-    return picks
+    picked = []
+    top_ratio = scored[0][1]
+    for index, (_, ratio, game_id) in enumerate(scored[:count]):
+        if drift < 1.15 and index >= 4 and ratio < 0.40 * top_ratio:
+            break
+        picked.append(game_id)
+    return picked[:10]
 
 
 def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    os.makedirs(out_dir, exist_ok=True)
-    for name in sorted(os.listdir(in_dir)):
-        if not name.endswith(".in"):
-            continue
-        with open(os.path.join(in_dir, name), encoding="utf-8") as fh:
-            snap = json.load(fh)
-        picks = rank_snapshot(snap["games"])
-        out_path = os.path.join(out_dir, name[:-3] + ".out")
-        with open(out_path, "w", encoding="utf-8") as fh:
-            json.dump({"ranked": picks}, fh)
+    input_dir = Path(os.environ.get("MAKEFUN_INPUT_DIR", "/input"))
+    output_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for path in sorted(input_dir.glob("*.in")):
+        snapshot = json.loads(path.read_text())
+        ranked = rank_games(snapshot["games"])
+        out_path = output_dir / (path.stem + ".out")
+        out_path.write_text(json.dumps({"ranked": ranked}))
 
 
 if __name__ == "__main__":
